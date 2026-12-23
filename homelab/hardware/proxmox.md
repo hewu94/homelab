@@ -7,22 +7,24 @@
 - **Kernel:** 6.8.12-20-pve
 - **Hardware:** Supermicro X10SRA
 - **CPU:** Intel Xeon E5-2690 v4 @ 2.60GHz (14 cores / 28 threads)
-- **RAM:** 94 GiB (+8 GiB swap)
+- **RAM:** 94 GiB (+8 GiB swap), ZFS ARC capped at 8 GiB, `vm.swappiness=10`
 
 ## Virtual Machines
 
-| VMID | Name | IP | RAM | Disk | Status | Purpose |
-|------|------|----|-----|------|--------|---------|
-| 101 | wireguard | 192.168.1.101 | 2 GiB | 10G | running | VPN (WireGuard) |
-| 103 | cctv | 192.168.1.103 | 8 GiB | 32G | running | CCTV / Surveillance |
-| 104 | home-assistant | 192.168.1.20 | 8 GiB | 32G | running | Home Assistant |
-| 105 | OpenCCU | 192.168.1.21 | 2 GiB | 6G | running | HomeMatic CCU |
-| 110 | mediastack | 192.168.1.110 | 4 GiB | 32G | running | Media services |
-| 120 | aiplatform | 192.168.1.120 | 24 GiB | 128G | running | AI platform (GPU) |
-| 121 | nextcloud-dpsg | 192.168.1.121 | 16 GiB | 32G | running | Nextcloud (DPSG) |
-| 122 | nextcloud-wueblu | 192.168.1.122 | 8 GiB | 32G | running | Nextcloud (Wueblu) |
-| 123 | nextcloud-test | 192.168.1.123 | 8 GiB | 32G | running | Nextcloud (test) |
-| 124 | nextcloud-vogt | 192.168.1.124 | 8 GiB | 32G | running | Nextcloud (Vogt) |
+As of 2026-12-23 (`qm list` / `qm config`). Balloon = minimum RAM the host may reclaim down to.
+
+| VMID | Name | IP | RAM | Balloon min | Disks | Status | Purpose |
+|------|------|----|-----|-------------|-------|--------|---------|
+| 100 | jumphost | — | 8 GiB | — | 64G | stopped | Jump host |
+| 101 | wireguard | 192.168.1.101 | 2 GiB | — | 10G | stopped | VPN (WireGuard) |
+| 103 | cctv | 192.168.1.103 | 8 GiB | — | ct 64G + data 1T | running | CCTV / Surveillance |
+| 104 | home-assistant | 192.168.1.20 | 8 GiB | — | 32G | running | Home Assistant |
+| 110 | mediastack | 192.168.1.110 | 12 GiB | — | ct 64G | running | Media services |
+| 120 | aiplatform | 192.168.1.120 | 20 GiB | — | ssd 256G | running | AI platform (GPU) |
+| 121 | nextcloud-dpsg | 192.168.1.121 | 8 GiB | 6 GiB | ct 32G + ssd 2T | running | Nextcloud (DPSG) |
+| 122 | nextcloud-wueblu | 192.168.1.122 | 8 GiB | 6 GiB | ct 32G + ssd 2T | running | Nextcloud (Wueblu) |
+| 123 | nextcloud-test | 192.168.1.123 | 4 GiB | — | ct 64G + data 512G | running | Nextcloud (test) |
+| 124 | nextcloud-vogt | 192.168.1.124 | 8 GiB | 6 GiB | ct 32G + data 4T | running | Nextcloud (Vogt) |
 
 ## Containers (LXC)
 
@@ -63,11 +65,19 @@
 
 ## ZFS Pools
 
+`zpool list` (2026-12-23): ct 476G, 30 % used · data 18.2T raw, 36 % · ssd 7.27T raw, 24 %.
+
+VM disks on `ssd` are thin-provisioned (`pvesm set ssd --sparse 1`, `refreservation=none` on the
+existing zvols). Before that, the thick zvols reserved their full size and Proxmox showed the pool as
+94.5 % full although only 24 % was allocated. The NC data disks on `ssd` (121, 122) have `discard=on`;
+run `fstrim -av` in the guests after large deletions. `zfs-auto-snapshot` is active on the whole
+`ssd` pool, including VM 120.
+
 ### ct — Container Storage (Mirror)
 
 | Pool | Layout | Size | Mountpoint |
 |------|--------|------|------------|
-| ct | 2x mirror (4x SanDisk 256G SSD) | 183G | /ct |
+| ct | 2x mirror (4x SanDisk 256G SSD) | 476G | /ct |
 
 ```
 mirror-0: SanDisk SDSSDH3 256G (×2)
@@ -80,7 +90,7 @@ Last scrub: 2026-03-08 — 0 errors
 
 | Pool | Layout | Size | Mountpoint |
 |------|--------|------|------------|
-| data | raidz1 (5x WD Red 4T) | 7.8T | /data |
+| data | raidz1 (5x WD Red 4T) | 18.2T raw | /data |
 
 ```
 raidz1-0: 5x WDC WD40EFZX 4TB
@@ -92,7 +102,7 @@ Last scrub: 2026-03-08 — 0 errors
 
 | Pool | Layout | Size | Mountpoint |
 |------|--------|------|------------|
-| ssd | raidz1 (4x WD Red SN700 2T NVMe) | 892G | /ssd |
+| ssd | raidz1 (4x WD Red SN700 2T NVMe) | 7.27T raw | /ssd |
 
 ```
 raidz1-0: 4x WD Red SN700 2TB NVMe
@@ -128,7 +138,16 @@ Last scrub: 2026-03-08 — 0 errors
 
 - USB backup drive (7.3T) mounted at /mnt/pve/usbBackup, 304G used
 - Boot drive 32% used (29G/94G)
-- RAM nearly full: 89G/94G used + swap fully used
+- Memory tuning (2026-12-23): running VMs had 92 GiB assigned on a 94 GiB host plus an uncapped
+  ZFS ARC (`c_max` 93 GiB), so the host swapped 7.5 GiB and IO pressure was ~11 %. Fix: ARC capped at
+  8 GiB (`/etc/modprobe.d/zfs.conf: options zfs zfs_arc_max=8589934592`, then `update-initramfs -u -k all`),
+  `vm.swappiness=10` (`/etc/sysctl.d/90-swappiness.conf`), cctv 16→8 GiB, aiplatform 24→20 GiB,
+  nextcloud-test 8→4 GiB, ballooning (min 6 GiB) on 121/122/124. Afterwards: swap 0, ~14 GiB free.
+  KSM is active and shares ~5 GiB between the similar Nextcloud VMs.
+- RAM/balloon/discard changes only take effect after a stop/start from Proxmox (`qm reboot <id>`),
+  not a reboot inside the guest.
+- Autoballooning starts above 80 % host RAM usage and shrinks VMs down to their balloon minimum —
+  4 GiB was too little for the AIO VMs (3.2 GiB in use, no swap in the guests), hence 6 GiB.
 - Firewall: disabled
 - Nextcloud VMs backed up both locally and to USB (redundant)
 - Containers 201 (data), 203 (plex), 204 (adguard), 206 (sabnzbd), 211 (limesurvey) are NOT backed up
