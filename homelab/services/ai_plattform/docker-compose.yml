@@ -7,6 +7,8 @@
 #   docker compose up -d
 #   docker exec ollama ollama pull gemma3:12b   # text generation, Context Chat answers
 #   docker exec ollama ollama pull qwen3:8b     # tool calling (Chat mit Tools)
+#   curl -X POST http://localhost:8000/v1/models/deepdml/faster-whisper-large-v3-turbo-ct2
+#   curl -X POST http://localhost:8000/v1/models/speaches-ai/piper-de_DE-thorsten-medium
 #
 # Prerequisites:
 #   - NVIDIA Container Toolkit installed, VM CPU type "host" (AVX2 for the CCB embedding server)
@@ -33,8 +35,12 @@ services:
   ollama:
     image: ollama/ollama:latest
     container_name: ollama
+    # KEEP_ALIVE avoids reloading the model from disk on every request; MAX_LOADED_MODELS=1
+    # keeps VRAM free for Speaches and the CCB embedding servers.
     environment:
       - OLLAMA_CONTEXT_LENGTH=16384
+      - OLLAMA_KEEP_ALIVE=30m
+      - OLLAMA_MAX_LOADED_MODELS=1
     restart: unless-stopped
     ports:
       - "11434:11434"
@@ -63,6 +69,31 @@ services:
       - open-webui:/app/backend/data
     depends_on:
       - ollama
+
+  # ═══ SHARED: Speaches — speech-to-text (Whisper) and text-to-speech (Piper) ═══
+  # OpenAI-compatible /v1/audio/transcriptions and /v1/audio/speech for integration_openai.
+  # The P40 (Pascal) has no fast FP16, hence int8. Models unload after 5 min idle.
+  # Models: deepdml/faster-whisper-large-v3-turbo-ct2, speaches-ai/piper-de_DE-thorsten-medium
+  speaches:
+    image: ghcr.io/speaches-ai/speaches:latest-cuda-12.6.3
+    container_name: speaches
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - WHISPER__COMPUTE_TYPE=int8
+      - STT_MODEL_TTL=300
+      - TTS_MODEL_TTL=300
+      - LOG_LEVEL=info
+    volumes:
+      - speaches_hf:/home/ubuntu/.cache/huggingface/hub
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
 
   # ═══ PER-INSTANCE: Context Chat Backends for Nextcloud ═══
   # Each CCB calls back to its Nextcloud over the LAN: NEXTCLOUD_URL=http://<domain>:11000
@@ -114,6 +145,7 @@ services:
 volumes:
   ollama: {}
   open-webui: {}
+  speaches_hf:
   ccb_nc1_data:
   ccb_nc2_data:
   ccb_nc3_data:

@@ -2,7 +2,8 @@
 
 > Reflects the live deployment as of 2026-12-23.
 > Nextcloud 35.0.4 (AIO), app_api 35.0.0, context_chat 5.6.0, assistant 4.3.0,
-> integration_openai 6.0.1, Context Chat Backend 5.6.0-cuda, Ollama, NVIDIA Tesla P40 24 GiB.
+> integration_openai 6.0.1, Context Chat Backend 5.6.0-cuda, Ollama, Speaches (STT/TTS),
+> NVIDIA Tesla P40 24 GiB.
 
 ---
 
@@ -15,7 +16,8 @@
  │ context_chat             │ ◀────────────────── │   NEXTCLOUD_URL=http://<domain>:11000│
  │ integration_openai       │   callbacks (LAN)   │   extra_hosts <domain> → NC VM IP    │
  │ assistant                │ ──────────────────▶ │ Ollama :11434 (gemma3:12b, qwen3:8b) │
- └──────────────────────────┘   /v1 (LAN)         └──────────────────────────────────────┘
+ │                          │   /v1 (LAN)         │ Speaches :8000 (Whisper, Piper)      │
+ └──────────────────────────┘                     └──────────────────────────────────────┘
 ```
 
 All traffic between Nextcloud and the GPU VM stays inside the LAN. Nothing goes through
@@ -26,6 +28,7 @@ Nginx Proxy Manager or the public internet:
   `extra_hosts` in compose resolves `<domain>` to the Nextcloud VM's LAN IP, so the
   Host header still matches `trusted_domains`.
 - Nextcloud → Ollama: `integration_openai` service URL `http://192.168.1.120:11434/v1`.
+- Nextcloud → Speaches: `integration_openai` service URL `http://192.168.1.120:8000/v1`.
 
 | Instance | Domain | NC VM | CCB container | CCB host port |
 |---|---|---|---|---|
@@ -68,6 +71,11 @@ curl http://localhost:11434/api/tags
 
 `OLLAMA_CONTEXT_LENGTH=16384` is set in compose. Context Chat sends prompts of
 ~11–12k tokens; with Ollama's default context they would be truncated.
+
+`OLLAMA_KEEP_ALIVE=30m` and `OLLAMA_MAX_LOADED_MODELS=1` are set as well. With the default
+5-minute keep-alive Ollama reloaded the model from disk for almost every request (568 GB read
+in a few days). One model at a time leaves VRAM for Speaches and the CCB embedding servers;
+switching between `gemma3:12b` and `qwen3:8b` costs one reload.
 
 ### Model choice on the Tesla P40
 
@@ -248,6 +256,9 @@ $OCC context_chat:stats | head   # Context Chat Backend reachable: Yes
 | Text erstellen, Chat, Zusammenfassen, Übersetzen, Überschrift, Themen, Umformulieren, Verbessern, Kontext schreiben, Emoji, Ton ändern, Korrekturlesen, Absätze neu formatieren, Bilder analysieren, Texterkennung | `gemma3:12b (Ollama)` |
 | Chat mit Tools, Chatte mit Tools, die Anhänge verwenden | `qwen3:8b (Ollama)` |
 | Context Chat, Context Chat search | Context Chat |
+| Audio transkribieren, Untertitel erzeugen | `deepdml/faster-whisper-large-v3-turbo-ct2 (speaches)` |
+| Sprache erstellen | `speaches-ai/piper-de_DE-thorsten-medium (speaches)` |
+| Audio übersetzen | Assistent |
 
 Context Chat generates its answers through the **Text erstellen** (`core:text2text`) provider,
 so that one must point to a working model.
@@ -255,8 +266,9 @@ so that one must point to a working model.
 > **Provider cache:** Nextcloud caches the provider selection for several minutes (observed 5–8 min).
 > Tests right after a change may still use the old provider. Wait before concluding anything.
 
-NC4 (Vogt) additionally keeps an OpenAI service (s1) for image/audio tasks; the Ollama service is s2
-and only provides text generation.
+NC4 (Vogt) additionally keeps an OpenAI service (s1) without API key; it is still the provider for image
+generation, tool chat, image analysis and OCR there (those tasks fail until a key is added). The
+Ollama service is s2 and only provides text generation; audio runs on Speaches (see Speech below).
 
 ---
 
@@ -303,6 +315,68 @@ fetch('/ocs/v2.php/taskprocessing/schedule?format=json', {method: 'POST',
 
 ---
 
+## Speech — Speaches (speech-to-text, text-to-speech)
+
+The Assistant's **Audio übersetzen** (`core:audio2audio:translate`) chains three providers:
+speech-to-text → **Übersetzen** (gemma3:12b) → text-to-speech. Without STT/TTS providers Nextcloud
+logs on every request:
+
+```
+Failed to get a provider for the speech-to-text task type
+Failed to set up TaskProcessing provider OCA\Assistant\TaskProcessing\AudioToAudioTranslateProvider
+```
+
+(The message says speech-to-text, but that code path actually looks up the **text-to-speech** provider.)
+Ollama can do neither, so a shared [Speaches](https://github.com/speaches-ai/speaches) container on
+VM 120 serves both via the OpenAI API.
+
+### On VM 120
+
+Service `speaches` in compose (image `latest-cuda-12.6.3`, port 8000, `WHISPER__COMPUTE_TYPE=int8`
+because the P40 has no fast FP16). Download the models once:
+
+```bash
+docker compose up -d speaches
+curl -X POST http://localhost:8000/v1/models/deepdml/faster-whisper-large-v3-turbo-ct2
+curl -X POST http://localhost:8000/v1/models/speaches-ai/piper-de_DE-thorsten-medium
+curl -s http://localhost:8000/v1/audio/speech -H 'Content-Type: application/json' \
+  -d '{"model":"speaches-ai/piper-de_DE-thorsten-medium","voice":"default","input":"Hallo, das ist ein Test.","response_format":"wav"}' -o /tmp/t.wav
+curl -s http://localhost:8000/v1/audio/transcriptions -F file=@/tmp/t.wav \
+  -F model=deepdml/faster-whisper-large-v3-turbo-ct2      # → {"text":"Hallo, das ist ein Test."}
+```
+
+Whisper large-v3-turbo (int8) needs ~1.5 GiB VRAM, Piper very little; both unload after 5 minutes
+idle (`STT_MODEL_TTL`/`TTS_MODEL_TTL`). Piper ignores the `voice` parameter, the voice is the model.
+Other German voices: `piper-de_DE-thorsten-high`, `-kerstin-low`, `-ramona-low`. Piper voices are
+single-language: an English translation is read with German pronunciation.
+
+### In each Nextcloud
+
+**Administration settings → Assistant → OpenAI and LocalAI integration → Connect a service**:
+
+- Service URL `http://192.168.1.120:8000/v1`, service name `speaches`, no API key
+- Disable text generation and image generation for this service
+- *Refresh model list*, then transcription model `deepdml/faster-whisper-large-v3-turbo-ct2`,
+  speech model `speaches-ai/piper-de_DE-thorsten-medium`
+
+The settings form saves each field separately and a save can overwrite a checkbox changed a moment
+earlier — reload the page and check that the service shows only *Audio-Transkription, Text zu Sprache*.
+
+Then set the task providers (table in 4.4). Notes:
+
+- **Audio übersetzen → Assistent** needs the **Assistant app** enabled. integration_openai's own
+  audio-translate provider runs all three steps on a single service, so it cannot combine Speaches
+  with Ollama.
+- The Ollama service must not publish transcription/TTS models (Ollama can't do audio; NC1 had a
+  leftover `gemma3:27b` there).
+- After changing providers the task-processing worker keeps the old provider for a few minutes;
+  the first tasks can fail or wait ~2 min.
+
+AIO runs a dedicated `occ taskprocessing:worker`, so tasks normally start within a second. Measured:
+TTS 1–2 s, transcription of a short sentence ~5 s, audio translation de → en 13–24 s.
+
+---
+
 ## Home Assistant (optional)
 
 Home Assistant's Ollama integration needs a model with tool support: use `qwen3:8b`
@@ -323,6 +397,9 @@ Home Assistant's Ollama integration needs a model with tool support: use `qwen3:
 | CCB embedding server fails on start | CPU without AVX2 → VM CPU type `host` |
 | Answers ignore obvious content | Chunk size too large (3.3) or noisy documents; check with `context_chat:search` |
 | Context Chat `No documents retrieved` | The asking user has nothing indexed yet; check `context_chat:stats` |
+| `Failed to get a provider for the speech-to-text task type` / `Failed to set up … AudioToAudioTranslateProvider` | No STT or TTS provider → Speaches (see Speech) |
+| Audio übersetzen only offers `<model> (Ollama)` or fails | Assistant app disabled → enable it, then provider **Assistent** |
+| Nextcloud 502 after enabling full-text search in AIO, container `unhealthy`, `occ fulltextsearch:index` running | AIO runs the first full-text index in the entrypoint before php-fpm starts (hours on 100k files). Skip: `touch $NEXTCLOUD_DATA_DIR/fts-index.done` in the container, kill the index process, index later with `docker exec -d -u www-data nextcloud-aio-nextcloud php occ fulltextsearch:index` |
 
 ## Security
 
