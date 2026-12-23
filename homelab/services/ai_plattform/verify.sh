@@ -41,7 +41,7 @@ echo ""
 echo "1. Docker Containers"
 echo "─────────────────────"
 
-EXPECTED_CONTAINERS=("ollama" "localai" "open-webui" "nc_app_context_chat_backend_nc1" "nc_app_context_chat_backend_nc2" "nc_app_context_chat_backend_nc3" "nc_app_context_chat_backend_nc4")
+EXPECTED_CONTAINERS=("ollama" "openwebui" "speaches" "nc_app_context_chat_backend_nc1" "nc_app_context_chat_backend_nc2" "nc_app_context_chat_backend_nc3" "nc_app_context_chat_backend_nc4")
 
 for c in "${EXPECTED_CONTAINERS[@]}"; do
   STATUS=$(docker inspect --format='{{.State.Status}}' "$c" 2>/dev/null) || STATUS="not found"
@@ -60,34 +60,23 @@ echo "2. Ollama LLM"
 echo "─────────────────────"
 check "Ollama API" "http://$HOST:11434/api/tags"
 
-MODEL_COUNT=$(curl -s "http://$HOST:11434/api/tags" 2>/dev/null | grep -c '"name"' || echo 0)
-EXPECTED_MODELS=("llama3.1:8b" "mistral" "qwen2.5:14b" "qwen2.5-coder")
-if [[ "$MODEL_COUNT" -ge ${#EXPECTED_MODELS[@]} ]]; then
-  echo "  ✓ Models loaded: $MODEL_COUNT"
-  curl -s "http://$HOST:11434/api/tags" 2>/dev/null | grep '"name"' | sed 's/.*"name":"\([^"]*\)".*/    → \1/'
-elif [[ "$MODEL_COUNT" -gt 0 ]]; then
-  echo "  ⚠ Only $MODEL_COUNT model(s) found (expected ${#EXPECTED_MODELS[@]})"
-  curl -s "http://$HOST:11434/api/tags" 2>/dev/null | grep '"name"' | sed 's/.*"name":"\([^"]*\)".*/    → \1/'
-  echo "  Missing models? Run:"
-  echo "    docker exec ollama ollama pull llama3.1:8b"
-  echo "    docker exec ollama ollama pull mistral:7b"
-  echo "    docker exec ollama ollama pull qwen2.5:14b"
-  echo "    docker exec ollama ollama pull qwen2.5-coder:14b"
-  ((WARN++))
-else
-  echo "  ⚠ No models pulled yet! Run:"
-  echo "    docker exec ollama ollama pull llama3.1:8b"
-  echo "    docker exec ollama ollama pull mistral:7b"
-  echo "    docker exec ollama ollama pull qwen2.5:14b"
-  echo "    docker exec ollama ollama pull qwen2.5-coder:14b"
-  ((WARN++))
-fi
+TAGS=$(curl -s "http://$HOST:11434/api/tags" 2>/dev/null)
+EXPECTED_MODELS=("gemma3:12b" "qwen3:8b")
+for m in "${EXPECTED_MODELS[@]}"; do
+  if grep -q "\"name\":\"$m\"" <<< "$TAGS"; then
+    echo "  ✓ Model $m"
+    ((PASS++))
+  else
+    echo "  ⚠ Model $m missing — run: docker exec ollama ollama pull $m"
+    ((WARN++))
+  fi
+done
 
-# ── LocalAI / Whisper ──
+# ── Open WebUI ──
 echo ""
-echo "3. LocalAI (Whisper STT)"
+echo "3. Open WebUI"
 echo "─────────────────────"
-check "LocalAI API" "http://$HOST:8300/v1/models"
+check "Open WebUI" "http://$HOST:8081/"
 
 # ── Context Chat Backends ──
 echo ""
@@ -99,9 +88,24 @@ for i in 1 2 3 4; do
   check "CCB NC$i (:$PORT)" "http://$HOST:$PORT/enabled"
 done
 
+# ── Speaches (STT/TTS) ──
+echo ""
+echo "5. Speaches (speech-to-text / text-to-speech)"
+echo "─────────────────────"
+check "Speaches API (:8000)" "http://$HOST:8000/v1/models"
+for MODEL in deepdml/faster-whisper-large-v3-turbo-ct2 speaches-ai/piper-de_DE-thorsten-medium; do
+  if curl -s --max-time 10 "http://$HOST:8000/v1/models" 2>/dev/null | grep -q "\"$MODEL\""; then
+    echo "  ✓ Model $MODEL — downloaded"
+    ((PASS++))
+  else
+    echo "  ✗ Model $MODEL — missing (curl -X POST http://$HOST:8000/v1/models/$MODEL)"
+    ((FAIL++))
+  fi
+done
+
 # ── GPU ──
 echo ""
-echo "5. GPU Status"
+echo "6. GPU Status"
 echo "─────────────────────"
 if command -v nvidia-smi &>/dev/null; then
   GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)
@@ -116,10 +120,10 @@ fi
 
 # ── Network ports ──
 echo ""
-echo "6. Port Accessibility (from GPU VM)"
+echo "7. Port Accessibility (from GPU VM)"
 echo "─────────────────────"
 
-for PORT in 11434 3000 8300 10034 10035 10036 10037; do
+for PORT in 11434 8081 8000 10034 10035 10036 10037; do
   if ss -tln 2>/dev/null | grep -q ":$PORT " || netstat -tln 2>/dev/null | grep -q ":$PORT "; then
     echo "  ✓ Port $PORT — listening"
     ((PASS++))

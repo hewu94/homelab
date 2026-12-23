@@ -1,5 +1,9 @@
 # Nextcloud AI Platform — Homelab Deployment Plan
 
+> **⚠️ Historical planning document (2026-03-30).** The live setup differs: CCB 5.6.0-cuda,
+> LAN-only callbacks, models `gemma3:12b` / `qwen3:8b`, no LocalAI. The current source of truth is
+> [SETUP-GUIDE.md](SETUP-GUIDE.md).
+
 > **Environment:** 1× Ubuntu VM on Proxmox with NVIDIA GPU passthrough + Docker, 4× Nextcloud AIO VMs  
 > **Goal:** Shared AI assistant, speech-to-text, text-to-speech, and per-instance Context Chat  
 > **Date:** 2026-03-30  

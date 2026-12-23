@@ -78,23 +78,29 @@ Overview of all services running in the home lab.
 
 | Service | Host | IP | Default Port | Purpose |
 |---------|------|----|-------------|---------|
-| AI Platform | VM 120 | 192.168.1.120 | — | Nextcloud AI backend (GTX 1070 passthrough) |
+| AI Platform | VM 120 | 192.168.1.120 | — | Nextcloud AI backend (NVIDIA Tesla P40 24 GiB passthrough) |
 
-> **Status:** In development. See [ai_plattform/nextcloud-ai-platform-homelab-plan.md](ai_plattform/nextcloud-ai-platform-homelab-plan.md) for full deployment plan. Accessible at ai.wueblu.com.
+> **Status:** In production for all 4 Nextcloud instances (as of 2026-12-23). Setup and operations: [ai_plattform/SETUP-GUIDE.md](ai_plattform/SETUP-GUIDE.md).
 
-**Planned Docker services on VM 120:**
+**Docker services on VM 120** (compose project in `/home/manager`):
 
 | Service | Port | Shared/Isolated | Purpose |
 |---------|------|----------------|---------|
-| Ollama | 11434 | Shared ×1 | LLM backend (llama3.1:8b) |
-| LocalAI (Whisper) | 8300 | Shared ×1 | Speech-to-text |
-| Context Chat Backend (NC1–4) | 10034–10037 | Isolated ×4 | Per-instance document Q&A |
+| Ollama | 11434 | Shared ×1 | LLM backend (`gemma3:12b` text, `qwen3:8b` tool calling) |
+| Open WebUI | 8081 | Shared ×1 | Chat UI for Ollama |
+| Speaches | 8000 | Shared ×1 | Speech-to-text (Whisper large-v3-turbo) and text-to-speech (Piper, German) for the Assistant |
+| Context Chat Backend 5.6.0-cuda (NC1–4) | 10034–10037 | Isolated ×4 | Per-instance document Q&A, own embedding server on the GPU |
 
-**Consumers:** All 4 Nextcloud instances (DPSG, Wueblu, Test, Vogt) via `integration_openai` + AppAPI.
+**Consumers:** All 4 Nextcloud instances (DPSG, Wueblu, Test, Vogt) via `integration_openai` + AppAPI (`manual_install` daemon). All traffic between Nextcloud and VM 120 stays in the LAN.
 
-**VRAM budget (8 GiB GTX 1070):**
-- Ollama (llama3.1:8b): ~5–6 GiB
-- 4× CCB embedding servers: ~2–3 GiB each — **use shared embedding server** (Phase 9) to fit within 8 GiB
+**VRAM budget (24 GiB Tesla P40):**
+- `gemma3:12b` at 16k context: ~7.8 GiB
+- `qwen3:8b` at 16k context: ~7.0 GiB
+- 4× CCB embedding servers (`multilingual-e5-large-instruct`): small, loaded on demand
+- Speaches: Whisper ~1.5 GiB + Piper, unloaded after 5 minutes idle
+- Ollama keeps one model loaded for 30 minutes (`OLLAMA_MAX_LOADED_MODELS=1`, `OLLAMA_KEEP_ALIVE=30m`)
+
+> **P40 limit:** with the current Ollama build, models with an embedding length above 4096 crash on the P40 (`CUDA error: too many resources requested for launch`). See [ai_plattform/SETUP-GUIDE.md](ai_plattform/SETUP-GUIDE.md#model-choice-on-the-tesla-p40).
 
 ## Surveillance
 
