@@ -1,7 +1,7 @@
 # Nextcloud Geo-Redundancy Plan
 
 > **Goal:** Run standby replicas of all 4 Nextcloud instances on a second server at a remote location with **automatic failover** when the primary becomes unreachable.  
-> **Scope:** Nextcloud only — AI platform (Ollama, CCB, LocalAI, Open WebUI) stays primary-only.  
+> **Scope:** Nextcloud only — AI platform (Ollama, CCB, Open WebUI) stays primary-only. Current AI platform setup: [SETUP-GUIDE.md](SETUP-GUIDE.md).  
 > **Constraint:** Remote/standby server is **IPv6-only** — requires Cloudflare Tunnel for IPv4 client access.  
 > **Constraint:** Both sites have **dynamic IPs** (no static) — requires DynDNS for WireGuard endpoints and Cloudflare A record updates.  
 > **Date:** 2026-05-19

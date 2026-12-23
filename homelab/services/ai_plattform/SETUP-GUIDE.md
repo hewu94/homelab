@@ -1,396 +1,319 @@
-# Nextcloud AI Platform — Step-by-Step Setup Guide
+# Nextcloud AI Platform — Setup & Operations Guide
 
-> Based on actual deployment to the homelab on 2026-03-30.
-> Tested with Nextcloud 32.0.6, CCB 5.3.0, Ollama, NVIDIA Tesla P40 24 GiB.
+> Reflects the live deployment as of 2026-12-23.
+> Nextcloud 35.0.4 (AIO), app_api 35.0.0, context_chat 5.6.0, assistant 4.3.0,
+> integration_openai 6.0.1, Context Chat Backend 5.6.0-cuda, Ollama, NVIDIA Tesla P40 24 GiB.
 
 ---
 
 ## Overview
 
-| Component | Host | IP | Port |
-|---|---|---|---|
-| Ollama (shared LLM) | VM 120 (aiplatform) | 192.168.1.120 | 11434 |
-| Open WebUI (chat UI) | VM 120 | 192.168.1.120 | 3000 |
-| CCB for NC1 (DPSG) | VM 120 | 192.168.1.120 | 10034 |
-| CCB for NC2 (Wueblu) | VM 120 | 192.168.1.120 | 10035 |
-| CCB for NC3 (Test) | VM 120 | 192.168.1.120 | 10036 |
-| CCB for NC4 (Vogt) | VM 120 | 192.168.1.120 | 10037 |
-| NC1 (DPSG) | VM 121 | 192.168.1.121 | 443 |
-| NC2 (Wueblu) | VM 122 | 192.168.1.122 | 443 |
-| NC3 (Test) | VM 123 | 192.168.1.123 | 443 |
-| NC4 (Vogt) | VM 124 | 192.168.1.124 | 443 |
+```
+ Nextcloud AIO (VM 121–124)                        GPU VM 120 (aiplatform, 192.168.1.120)
+ ┌──────────────────────────┐   AppAPI (LAN)      ┌──────────────────────────────────────┐
+ │ app_api  manual_install  │ ──────────────────▶ │ CCB ncX  :1003x  (5.6.0-cuda, GPU)   │
+ │ context_chat             │ ◀────────────────── │   NEXTCLOUD_URL=http://<domain>:11000│
+ │ integration_openai       │   callbacks (LAN)   │   extra_hosts <domain> → NC VM IP    │
+ │ assistant                │ ──────────────────▶ │ Ollama :11434 (gemma3:12b, qwen3:8b) │
+ └──────────────────────────┘   /v1 (LAN)         └──────────────────────────────────────┘
+```
+
+All traffic between Nextcloud and the GPU VM stays inside the LAN. Nothing goes through
+Nginx Proxy Manager or the public internet:
+
+- Nextcloud → CCB: AppAPI daemon `manual_install` points to `192.168.1.120`.
+- CCB → Nextcloud: `NEXTCLOUD_URL=http://<domain>:11000` (the AIO Apache port, plain HTTP).
+  `extra_hosts` in compose resolves `<domain>` to the Nextcloud VM's LAN IP, so the
+  Host header still matches `trusted_domains`.
+- Nextcloud → Ollama: `integration_openai` service URL `http://192.168.1.120:11434/v1`.
+
+| Instance | Domain | NC VM | CCB container | CCB host port |
+|---|---|---|---|---|
+| NC1 (DPSG) | cloud.dpsg-bruenninghausen.de | VM 121 / 192.168.1.121 | `nc_app_context_chat_backend_nc1` | 10034 |
+| NC2 (Wueblu) | cloud.wueblu.com | VM 122 / 192.168.1.122 | `nc_app_context_chat_backend_nc2` | 10035 |
+| NC3 (Test) | test.dpsg-bruenninghausen.de | VM 123 / 192.168.1.123 | `nc_app_context_chat_backend_nc3` | 10036 |
+| NC4 (Vogt) | vogt-cloud.de | VM 124 / 192.168.1.124 | `nc_app_context_chat_backend_nc4` | 10037 |
+
+Every CCB listens on port 10034 inside its container; only the host port differs.
 
 ---
 
-## Phase 1 — Deploy Ollama on GPU VM
+## Phase 1 — GPU VM prerequisites
 
-### 1.1 Verify GPU passthrough
+- **CPU type `host`** in Proxmox for VM 120. The CCB embedding server (llama.cpp) needs AVX2;
+  the default `kvm64` CPU type does not expose it.
+- **GPU passthrough** of the Tesla P40 and the NVIDIA Container Toolkit:
+
+  ```bash
+  ssh manager@192.168.1.120
+  nvidia-smi
+  docker run --rm --gpus all nvidia/cuda:12.2.2-runtime-ubuntu22.04 nvidia-smi
+  ```
+
+- **Compose project location:** `/home/manager` (project name `manager`), with
+  `docker-compose.yml`, an optional `docker-compose.override.yml` and `env/nc{1..4}.env`.
+  The file in this repo is the merged reference version.
+
+---
+
+## Phase 2 — Ollama
 
 ```bash
-ssh manager@192.168.1.120
-nvidia-smi
-docker run --rm --gpus all nvidia/cuda:12.2.2-runtime-ubuntu22.04 nvidia-smi
-```
-
-### 1.2 Start Ollama
-
-```bash
-cd ~/ai-plattform
+cd ~
 docker compose up -d ollama
-```
-
-### 1.3 Pull models
-
-Four models cover all use cases (chat, Home Assistant agent, personal agent, coding agent):
-
-```bash
-docker exec ollama ollama pull llama3.1:8b          # Chat (~4.7 GB, ~6 GB VRAM)
-docker exec ollama ollama pull mistral:7b            # Home Assistant agent (~4.1 GB, ~5 GB VRAM)
-docker exec ollama ollama pull qwen2.5:14b           # Personal agent (~9 GB, ~11 GB VRAM)
-docker exec ollama ollama pull qwen2.5-coder:14b     # Coding agent (~9 GB, ~11 GB VRAM)
-```
-
-| Model | Use Case | Why This Model |
-|---|---|---|
-| `llama3.1:8b` | Nextcloud Assistant / general chat | Fast, great all-rounder |
-| `mistral:7b` | Home Assistant conversation agent | Reliable structured/JSON output for HA service calls |
-| `qwen2.5:14b` | Personal agent, planning, summarization | Best reasoning at 14B, strong German |
-| `qwen2.5-coder:14b` | Code generation, debugging | Purpose-built for code |
-
-> **VRAM note:** P40 has 24 GB. Ollama loads/unloads dynamically (max 2 models concurrently by default). All 4 models are stored on disk but only active ones use VRAM.
-
-### 1.4 Verify Ollama
-
-```bash
+docker exec ollama ollama pull gemma3:12b   # text generation, Context Chat answers
+docker exec ollama ollama pull qwen3:8b     # tool calling ("Chat mit Tools" / Context Agent)
 curl http://localhost:11434/api/tags
 ```
 
-Expected: JSON listing `llama3.1:8b`, `mistral:7b`, `qwen2.5:14b`, `qwen2.5-coder:14b`.
+`OLLAMA_CONTEXT_LENGTH=16384` is set in compose. Context Chat sends prompts of
+~11–12k tokens; with Ollama's default context they would be truncated.
+
+### Model choice on the Tesla P40
+
+The current Ollama build (llama.cpp runner) crashes on the P40 with models whose
+**embedding length is above 4096**:
+
+```
+ggml_cuda_op_rms_norm_fused → CUDA error: too many resources requested for launch
+```
+
+This happens at model load regardless of context size, batch size or the number of GPU layers.
+Check a model before using it:
+
+```bash
+curl -s http://localhost:11434/api/show -d '{"model":"<name>"}' | grep -o '"[a-z0-9]*\.embedding_length":[0-9]*'
+```
+
+| Model | Embedding length | Works on P40 | Notes |
+|---|---|---|---|
+| `gemma3:12b` | 3840 | yes | **Text model.** ~7.8 GiB VRAM at 16k context; capabilities: completion, vision (no tools) |
+| `qwen3:8b` | 4096 | yes | **Tool-calling model.** ~7.0 GiB VRAM; capabilities: completion, tools, thinking |
+| `mixtral:8x7b` | 4096 | yes | Works, but 26 GB, slower and worse German than gemma3:12b; removed |
+| `mistral-nemo:12b` | 5120 | **no** | CUDA crash |
+| `gemma3:27b` | 5376 | **no** | CUDA crash (CPU only) |
+| `qwen3.8` | 5120 | **no** | CUDA crash |
+
+Measured on the P40 with a full Context Chat prompt (~11.5k tokens): `gemma3:12b` processes
+~500 tokens/s and generates ~20 tokens/s, so one Context Chat answer takes **25–30 s**
+(35–45 s while the backends are indexing).
 
 ---
 
-## Phase 2 — Deploy Context Chat Backend (per NC instance)
+## Phase 3 — Context Chat Backend (per instance)
 
-### 2.1 Create the .env file
+### 3.1 Env file
 
-For each Nextcloud instance, create `env/ncX.env`. Example for NC3:
+`env/ncX.env` (template, see `env/` in this repo):
 
 ```dotenv
-AA_VERSION=3.0.0
 APP_ID=context_chat_backend
-APP_DISPLAY_NAME=Context Chat Backend
-APP_VERSION=5.3.0
+APP_VERSION=5.6.0
 APP_HOST=0.0.0.0
 APP_PORT=10034
-APP_SECRET=<generate-unique-secret>
+APP_SECRET=<openssl rand -hex 32>
 APP_PERSISTENT_STORAGE=/nc_app_context_chat_backend_data
-NEXTCLOUD_URL=https://test.dpsg-bruenninghausen.de
+NEXTCLOUD_URL=http://<domain>:11000
 NVIDIA_VISIBLE_DEVICES=all
 NVIDIA_DRIVER_CAPABILITIES=compute
 CUDA_VISIBLE_DEVICES=0
+CC_DOWNLOAD_MODELS_FROM_HF=true
 ```
 
-Generate a unique secret:
+- `APP_VERSION` must match the `version` used at registration (5.6.0).
+- Never commit the real `APP_SECRET`. Generate one per instance with `openssl rand -hex 32`.
 
-```bash
-openssl rand -hex 32
+### 3.2 Compose service
+
+Image `ghcr.io/nextcloud-releases/context_chat_backend:5.6.0-cuda` (the `-cuda` tag runs the
+embedding server on the GPU), plus the NVIDIA device reservation and `extra_hosts`:
+
+```yaml
+  context-chat-nc3:
+    image: ghcr.io/nextcloud-releases/context_chat_backend:5.6.0-cuda
+    container_name: nc_app_context_chat_backend_nc3
+    restart: unless-stopped
+    ports:
+      - "10036:10034"
+    env_file: ./env/nc3.env
+    extra_hosts:
+      - "test.dpsg-bruenninghausen.de:192.168.1.123"
+    volumes:
+      - ccb_nc3_data:/nc_app_context_chat_backend_data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
 ```
 
-**Critical:** `NEXTCLOUD_URL` must be the actual HTTPS URL of the target Nextcloud instance. The CCB calls back to this URL.
-
-### 2.2 Start the CCB container
-
 ```bash
-cd ~/ai-plattform
 docker compose up -d context-chat-nc3
-```
-
-First start downloads the embedding model (`multilingual-e5-large-instruct`) from HuggingFace — takes 2-5 minutes.
-
-### 2.3 Monitor startup
-
-```bash
 docker logs -f nc_app_context_chat_backend_nc3
 ```
 
-Wait until you see:
+Until the app is registered in Nextcloud, the log shows
+`App is disabled, request processing thread will sleep` — that is expected.
 
-```
-INFO:     Uvicorn running on http://localhost:5000 (Press CTRL+C to quit)
-```
+### 3.3 Chunk size (do this before the first indexing)
 
-This means the embedding server is ready.
-
-### 2.4 Verify the CCB
+The embedding model reads at most 512 tokens per chunk. The default `embedding_chunk_size: 2000`
+(characters) often exceeds that, so the tail of a chunk is ignored. Use 1000:
 
 ```bash
-curl http://localhost:10036/enabled
+C=nc_app_context_chat_backend_nc3
+F=/nc_app_context_chat_backend_data/config.yaml
+docker exec $C sed -i 's/^embedding_chunk_size: .*/embedding_chunk_size: 1000/' $F
+docker exec $C grep '^embedding_chunk_size' $F
+docker restart $C
 ```
 
-Should return a 200 response.
+`config.yaml` is created in the volume on first start from the image's `config.gpu.yaml`.
+If you change the chunk size after indexing, run `context_chat:wipe --force --reindex` (Phase 5).
+
+> If a volume was first created by a non-CUDA image, it contains a CPU config. Remove the volume
+> before switching to the `-cuda` image (`docker compose rm -sf <service>` and `docker volume rm manager_ccb_ncX_data`).
 
 ---
 
-## Phase 3 — Install Nextcloud Apps (order matters!)
-
-SSH into the Nextcloud VM and run these **in order**:
+## Phase 4 — Nextcloud (on each NC VM)
 
 ```bash
-ssh dpsg@192.168.1.123
+OCC="docker exec -u 33 nextcloud-aio-nextcloud php occ"
 ```
 
-### 3.1 Install AppAPI
+### 4.1 Apps
 
 ```bash
-docker exec -u 33 nextcloud-aio-nextcloud php occ app:install app_api
+$OCC app:enable app_api context_chat assistant integration_openai
+$OCC app:list | grep -E 'app_api|context_chat|assistant|integration_openai'
 ```
 
-### 3.2 Install integration_openai
+After a Nextcloud major upgrade, AIO may leave apps disabled
+(`app_api: 35.0.0 (installed 33.0.0)`, and `There are no commands defined in the "app_api" namespace`).
+`app:enable` upgrades and re-enables them.
+
+### 4.2 Deploy daemon
 
 ```bash
-docker exec -u 33 nextcloud-aio-nextcloud php occ app:install integration_openai
+$OCC app_api:daemon:list | grep -q manual_install || \
+  $OCC app_api:daemon:register --net host manual_install "Manual Install" manual-install http 192.168.1.120 https://<domain>
 ```
 
-### 3.3 Install Context Chat (PHP app)
+### 4.3 Register the backend
+
+Show the secret on VM 120 (`grep '^APP_SECRET' ~/env/ncX.env`) and paste it at the prompt —
+don't put it in shell history or chat:
 
 ```bash
-docker exec -u 33 nextcloud-aio-nextcloud php occ app:install context_chat
+read -rsp 'APP_SECRET: ' S; echo
 ```
 
-### 3.4 Install Assistant
+```bash
+PORT=10036   # 10034 NC1, 10035 NC2, 10036 NC3, 10037 NC4
+$OCC app_api:app:unregister context_chat_backend --force
+$OCC app_api:app:register context_chat_backend manual_install --wait-finish --json-info \
+  "{\"appid\":\"context_chat_backend\",\"name\":\"Context Chat Backend\",\"daemon_config_name\":\"manual_install\",\"version\":\"5.6.0\",\"secret\":\"$S\",\"port\":$PORT}"
+unset S
+$OCC app_api:app:list            # context_chat_backend ... 5.6.0 [enabled]
+$OCC context_chat:stats | head   # Context Chat Backend reachable: Yes
+```
+
+`setup-nextcloud.sh` does 4.1–4.3 in one go.
+
+### 4.4 integration_openai → Ollama
+
+**Administration settings → Assistant → OpenAI and LocalAI integration**:
+
+- Service URL: `http://192.168.1.120:11434/v1`, service name `Ollama`, no API key
+- Text models to publish: `gemma3:12b`, `qwen3:8b`
+- Disable image generation, transcription and text-to-speech for this service (Ollama can't do them)
+
+**Administration settings → Assistant → Task providers:**
+
+| Task types | Provider |
+|---|---|
+| Text erstellen, Chat, Zusammenfassen, Übersetzen, Überschrift, Themen, Umformulieren, Verbessern, Kontext schreiben, Emoji, Ton ändern, Korrekturlesen, Absätze neu formatieren, Bilder analysieren, Texterkennung | `gemma3:12b (Ollama)` |
+| Chat mit Tools, Chatte mit Tools, die Anhänge verwenden | `qwen3:8b (Ollama)` |
+| Context Chat, Context Chat search | Context Chat |
+
+Context Chat generates its answers through the **Text erstellen** (`core:text2text`) provider,
+so that one must point to a working model.
+
+> **Provider cache:** Nextcloud caches the provider selection for several minutes (observed 5–8 min).
+> Tests right after a change may still use the old provider. Wait before concluding anything.
+
+NC4 (Vogt) additionally keeps an OpenAI service (s1) for image/audio tasks; the Ollama service is s2
+and only provides text generation.
+
+---
+
+## Phase 5 — Indexing
+
+Background jobs do the indexing; AIO runs `cron.php` every 5 minutes, no extra crontab is needed.
 
 ```bash
-docker exec -u 33 nextcloud-aio-nextcloud php occ app:install assistant
+$OCC context_chat:stats                      # progress, queue sizes, backend reachability
+$OCC context_chat:reindex                    # schedule a re-index of all providers
+$OCC context_chat:wipe --force --reindex     # delete the vector DB and queues, then re-index
+$OCC context_chat:search <user> "<query>"    # check retrieval without the LLM
+```
+
+There is no `context_chat:scan` in 5.x.
+
+The first indexing of a large instance takes hours (NC2: ~43k files, NC4: ~11k files).
+Answers are slower during that time because the embedding servers share the GPU with Ollama.
+To pause one instance: `docker stop nc_app_context_chat_backend_ncX`; the queue in Nextcloud is kept.
+
+**Retrieval quality tips**
+
+- Skeleton files (`Nextcloud Manual.pdf`, sample `.odt`/`.ods`) add noise; delete them in admin/test accounts.
+- Conflicting documents produce conflicting answers — the model picks whichever chunk ranks higher.
+
+---
+
+## Phase 6 — Verify
+
+```bash
+bash verify.sh          # on VM 120
+```
+
+In Nextcloud: Assistant → **Kontext-Chat → Context Chat**, ask a question about an indexed document.
+The answer lists the source files underneath.
+
+API smoke test (logged-in browser console on the NC instance):
+
+```js
+fetch('/ocs/v2.php/taskprocessing/schedule?format=json', {method: 'POST',
+  headers: {'OCS-APIRequest': 'true', requesttoken: OC.requestToken, 'Content-Type': 'application/json'},
+  body: JSON.stringify({type: 'core:text2text', appId: 'smoke', input: {input: 'Sag nur: Hallo'}})})
 ```
 
 ---
 
-## Phase 4 — Configure integration_openai (Ollama)
+## Home Assistant (optional)
 
-In the Nextcloud web UI:
-
-1. Go to **Administration Settings → Artificial Intelligence → OpenAI and LocalAI integration**
-2. Set:
-   - **Service URL**: `http://192.168.1.120:11434`
-   - Check **Use Ollama-specific features**
-   - **Default completion model**: `llama3.1:8b`
-
-   > Other models (`mistral:7b`, `qwen2.5:14b`, `qwen2.5-coder:14b`) are also available via the Ollama endpoint but the default for Nextcloud text generation should be `llama3.1:8b` for speed.
-
-3. Save
-
-This provides the Text2Text task provider that Context Chat uses for LLM queries.
-
----
-
-## Phase 5 — Register CCB via AppAPI
-
-### 5.1 Register a manual deploy daemon
-
-```bash
-docker exec -u 33 nextcloud-aio-nextcloud php occ app_api:daemon:register \
-  --net host \
-  manual_install "Manual Install" manual-install \
-  http 192.168.1.120 https://test.dpsg-bruenninghausen.de
-```
-
-### 5.2 Register the Context Chat Backend
-
-**The secret must match `APP_SECRET` in the .env file!**
-
-For NC3 (port 10036):
-
-```bash
-docker exec -u 33 nextcloud-aio-nextcloud php occ app_api:app:register \
-  context_chat_backend manual_install \
-  --json-info "{\"appid\":\"context_chat_backend\",\"name\":\"Context Chat Backend\",\"daemon_config_name\":\"manual_install\",\"version\":\"5.3.0\",\"secret\":\"9d937bc18eeb4ec4b54ff58b47cfb43cc1115697bfce48958af464950dfe4a66\",\"port\":10036,\"scopes\":[],\"system_app\":0}" \
-  --force-scopes --wait-finish
-```
-
-### 5.3 Verify registration
-
-```bash
-docker exec -u 33 nextcloud-aio-nextcloud php occ app_api:app:list
-```
-
-Should show `context_chat_backend` as enabled.
-
-### Troubleshooting: Unregister and re-register
-
-If the URL or secret was wrong:
-
-```bash
-docker exec -u 33 nextcloud-aio-nextcloud php occ app_api:app:unregister context_chat_backend --force
-```
-
-Then repeat step 5.2.
-
----
-
-## Phase 6 — Trigger Initial File Indexing
-
-Context Chat does **not** automatically index existing files. You must trigger a scan.
-
-### 6.1 Scan files for all users
-
-```bash
-docker exec -u 33 nextcloud-aio-nextcloud php occ context_chat:scan admin
-```
-
-Repeat for each user that should have their files indexed, or use `--all-users` if supported.
-
-### 6.2 Process the indexing queue
-
-```bash
-docker exec -u 33 nextcloud-aio-nextcloud php occ background-job:worker -t 300
-```
-
-This runs background jobs for 5 minutes. During this time, files are sent to the CCB for embedding.
-
-### 6.3 Monitor indexing from the CCB side
-
-In another terminal on the GPU VM:
-
-```bash
-docker logs -f nc_app_context_chat_backend_nc3 2>&1 | grep -v countIndexedDocuments
-```
-
-You should see `/loadSources` PUT requests and `/v1/embeddings` POST calls as documents are processed.
-
-### 6.4 Check indexing progress
-
-```bash
-docker exec -u 33 nextcloud-aio-nextcloud php occ context_chat:stats
-```
-
-Repeat the background-job:worker command until "Files successfully sent to backend" matches "Total eligible files".
-
----
-
-## Phase 7 — Set Up Persistent Cron
-
-Without a cron job, new/changed files won't be indexed automatically.
-
-### 7.1 Add a crontab entry on the Nextcloud host
-
-```bash
-crontab -e
-```
-
-Add:
-
-```
-*/5 * * * * docker exec -u 33 nextcloud-aio-nextcloud php -f /var/www/html/cron.php
-```
-
-### 7.2 Verify cron is working
-
-After 5 minutes, check in Nextcloud under **Administration Settings → Basic settings**. The "Last job ran" timestamp should be recent.
-
----
-
-## Phase 8 — Verify Everything Works
-
-### 8.1 Test LLM via Assistant
-
-1. Open Nextcloud in the browser
-2. Click the Assistant icon (wand) in the top bar
-3. Type a prompt like "Explain what Nextcloud is"
-4. You should get a response from llama3.1:8b
-
-### 8.2 Test Context Chat search
-
-```bash
-docker exec -u 33 nextcloud-aio-nextcloud php occ context_chat:search admin "Nextcloud"
-```
-
-Should return matching documents.
-
-### 8.3 Test Context Chat via Assistant
-
-1. Open the Assistant
-2. Select "Context Chat" as the task type
-3. Ask a question about your files, e.g. "What does the Nextcloud Manual say about sharing?"
-4. The response should reference your indexed documents
-
-### 8.4 Check GPU usage
-
-```bash
-ssh manager@192.168.1.120
-nvidia-smi
-```
-
-Expected VRAM usage:
-- Ollama (llama3.1:8b): ~5.3 GiB
-- Ollama (mistral:7b, if loaded): ~4.5 GiB
-- Ollama (qwen2.5:14b, if loaded): ~10.5 GiB
-- Each CCB embedding server: ~322 MiB
-- Total with 1 CCB + chat model: ~5.6 GiB / 24 GiB
-
----
-
-## Phase 9 — Configure Home Assistant Agent
-
-Connect the Home Assistant VM to Ollama for a smart home conversation agent.
-
-### 9.1 Add the Ollama integration in Home Assistant
-
-1. Go to **Settings → Devices & Services → Add Integration → Ollama**
-2. Set URL: `http://192.168.1.120:11434`
-3. Select model: `mistral:7b`
-
-### 9.2 Configure the system prompt
-
-In the Ollama integration options, set the system prompt:
-
-```
-You are a home automation assistant. You control a smart home via Home Assistant.
-Available areas: Living Room, Kitchen, Bedroom, Office, Garden.
-Available device types: lights, switches, climate, covers, media players.
-When the user asks to control a device, respond with the appropriate service call.
-Always confirm what action you took.
-```
-
-### 9.3 Assign as conversation agent
-
-1. Go to **Settings → Voice assistants**
-2. Create or edit an assistant
-3. Set the conversation agent to the Ollama integration
-
-### 9.4 Verify
-
-Open the Home Assistant chat and say "Turn on the living room lights". The agent should respond with the appropriate action.
-
----
-
-## Port Reference (per NC instance)
-
-| NC Instance | Domain | CCB Port | Secret (from .env) |
-|---|---|---|---|
-| NC1 (DPSG) | dpsg-bruenninghausen.de | 10034 | see env/nc1.env |
-| NC2 (Wueblu) | wueblu.com | 10035 | see env/nc2.env |
-| NC3 (Test) | test.dpsg-bruenninghausen.de | 10036 | see env/nc3.env |
-| NC4 (Vogt) | vogt-cloud.de | 10037 | see env/nc4.env |
+Home Assistant's Ollama integration needs a model with tool support: use `qwen3:8b`
+(URL `http://192.168.1.120:11434`).
 
 ---
 
 ## Common Issues
 
-### CCB shows "enabled" but no files are indexed
-- Run `context_chat:scan <user>` to queue files
-- Run `background-job:worker -t 300` to process the queue
-- Background jobs must run as uid 33 (www-data), not root
+| Symptom | Cause / Fix |
+|---|---|
+| `There are no commands defined in the "app_api" namespace` | App disabled after NC upgrade → `occ app:enable app_api context_chat` |
+| `Context Chat Backend reachable: No` | Wrong secret/port at registration, container down, or `NEXTCLOUD_URL` not reachable from the container. Re-register (4.3). |
+| Text tasks fail with `model '<x>' not found` | Provider points to a model that is no longer in Ollama → change provider (4.4), wait for the cache |
+| Tool chat fails | Provider model has no `tools` capability (e.g. `gemma3:12b`) → use `qwen3:8b` |
+| Ollama crashes with `too many resources requested for launch` | Model embedding length > 4096 on the P40, see model table |
+| CCB embedding server fails on start | CPU without AVX2 → VM CPU type `host` |
+| Answers ignore obvious content | Chunk size too large (3.3) or noisy documents; check with `context_chat:search` |
+| Context Chat `No documents retrieved` | The asking user has nothing indexed yet; check `context_chat:stats` |
 
-### Wrong NEXTCLOUD_URL in .env
-- CCB can't call back to Nextcloud for LLM requests
-- Fix the URL in the .env, recreate the container, then unregister/re-register via `app_api:app:unregister` + `app_api:app:register`
+## Security
 
-### Cron jobs only process Deck/Notifications, never Context Chat
-- The FileSystemListenerJob only fires for file change events
-- You must trigger an initial scan with `context_chat:scan`
-- Subsequent changes are picked up automatically if cron is running
-
-### VRAM not enough to run all 4 CCBs
-- With the P40 (24 GiB) there is enough VRAM to run all 4 CCBs with their own embedding server
-- If needed, use `CC_EM_BASE_URL` in the .env for instances 2-4 to share a single embedding server
-- This reduces per-instance VRAM from ~322 MiB to near zero for embedding
+- `APP_SECRET`s live only in `~/env/ncX.env` on VM 120 — never in this repo.
+- Rotate a secret: new value in the env file → `docker compose up -d context-chat-ncX` → re-register (4.3).

@@ -18,7 +18,7 @@
 | 104 | home-assistant | 192.168.1.20 | 8 GiB | 32G | running | Home Assistant |
 | 105 | OpenCCU | 192.168.1.21 | 2 GiB | 6G | running | HomeMatic CCU |
 | 110 | mediastack | 192.168.1.110 | 4 GiB | 32G | running | Media services |
-| 120 | aiplatform | 192.168.1.120 | 16 GiB | 128G | running | AI platform (GPU) |
+| 120 | aiplatform | 192.168.1.120 | 24 GiB | 128G | running | AI platform (GPU) |
 | 121 | nextcloud-dpsg | 192.168.1.121 | 16 GiB | 32G | running | Nextcloud (DPSG) |
 | 122 | nextcloud-wueblu | 192.168.1.122 | 8 GiB | 32G | running | Nextcloud (Wueblu) |
 | 123 | nextcloud-test | 192.168.1.123 | 8 GiB | 32G | running | Nextcloud (test) |
@@ -112,6 +112,8 @@ Last scrub: 2026-03-08 — 0 errors
 - **NVIDIA Tesla P40** (24 GiB GDDR5X VRAM)
 - PCI passthrough to aiplatform (VM 120)
 - TDP: 250W
+- VM 120 uses CPU type `host` (the Context Chat embedding server needs AVX2)
+- With the current Ollama build, models with an embedding length above 4096 crash on this card — see [services/ai_plattform/SETUP-GUIDE.md](../services/ai_plattform/SETUP-GUIDE.md#model-choice-on-the-tesla-p40)
 
 ## Backup Jobs
 
