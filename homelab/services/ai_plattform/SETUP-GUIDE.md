@@ -195,6 +195,16 @@ After a Nextcloud major upgrade, AIO may leave apps disabled
 (`app_api: 35.0.0 (installed 33.0.0)`, and `There are no commands defined in the "app_api" namespace`).
 `app:enable` upgrades and re-enables them.
 
+> **⚠️ AIO disables AppAPI on every container start** unless *HaRP* or the *Docker Socket Proxy*
+> is enabled in the AIO interface (`Containers/nextcloud/entrypoint.sh`: with neither enabled and
+> `REMOVE_DISABLED_APPS=yes`, it runs `occ app:disable app_api`). The nightly AIO backup/update
+> restarts the containers, so Context Chat stops working overnight.
+>
+> **Fix:** enable **HaRP** in the AIO interface (`https://<NC VM IP>:8080` → Optional containers).
+> AIO then keeps AppAPI enabled. The HaRP container and its `harp_aio` daemon are not used by
+> Context Chat; the backend keeps running through `manual_install`.
+> Alternative: start the AIO mastercontainer with `NEXTCLOUD_KEEP_DISABLED_APPS=true`.
+
 ### 4.2 Deploy daemon
 
 ```bash
@@ -305,6 +315,7 @@ Home Assistant's Ollama integration needs a model with tool support: use `qwen3:
 | Symptom | Cause / Fix |
 |---|---|
 | `There are no commands defined in the "app_api" namespace` | App disabled after NC upgrade → `occ app:enable app_api context_chat` |
+| Context Chat stops every night, `Context Chat Backend reachable: No`, log shows `failed to create instance of background job: OCA\AppAPI\…` | AIO disabled AppAPI on container restart → enable HaRP in the AIO interface (see 4.1), then `occ app:enable app_api` |
 | `Context Chat Backend reachable: No` | Wrong secret/port at registration, container down, or `NEXTCLOUD_URL` not reachable from the container. Re-register (4.3). |
 | Text tasks fail with `model '<x>' not found` | Provider points to a model that is no longer in Ollama → change provider (4.4), wait for the cache |
 | Tool chat fails | Provider model has no `tools` capability (e.g. `gemma3:12b`) → use `qwen3:8b` |
